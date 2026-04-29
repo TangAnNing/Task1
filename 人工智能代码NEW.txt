@@ -1,0 +1,994 @@
+# ============================================================================
+# 代码块 1: 挂载 Google Drive 和解压数据集
+# ============================================================================
+
+from google.colab import drive
+drive.mount('/content/drive')
+print("Google Drive 挂载成功！")
+
+import os
+
+# 设置项目路径
+DRIVE_PROJECT_PATH = '/content/drive/MyDrive/cv_project'
+ZIP_FILE_PATH = os.path.join(DRIVE_PROJECT_PATH, 'archive.zip')
+
+# 解压数据集到 Colab 临时目录
+DATASET_DIR = '/content/dataset'
+!unzip -q "{ZIP_FILE_PATH}" -d "{DATASET_DIR}"
+
+# 检查解压后的文件
+!ls "{DATASET_DIR}"
+print("数据集解压完成！")
+
+
+# ============================================================================
+# 代码块 2: 导入库和设置超参数
+# ============================================================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from PIL import Image
+import random
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader, Subset
+from torchvision import models, transforms
+import warnings
+warnings.filterwarnings('ignore')
+
+# 设置随机种子以确保可重复性
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(SEED)
+
+# 路径配置
+DATA_DIR = '/content/dataset'
+TRAIN_DIR = os.path.join(DATA_DIR, 'Train')
+TEST_CSV_PATH = os.path.join(DATA_DIR, 'Test.csv')
+TEST_IMG_DIR = DATA_DIR
+
+# 检查GPU可用性
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"将使用设备: {DEVICE}")
+if torch.cuda.is_available():
+    print(f"GPU型号: {torch.cuda.get_device_name(0)}")
+
+# 超参数配置
+NUM_CLASSES = 43
+BATCH_SIZE = 64
+EPOCHS = 20  # 增加训练轮次
+LEARNING_RATE = 0.001
+EARLY_STOP_PATIENCE = 5  # 早停容忍度
+VALIDATION_SPLIT = 0.2  # 验证集比例
+
+# 类别名称（中文）
+CLASS_NAMES = [
+    '限速20', '限速30', '限速50', '限速60', '限速70', '限速80', '解除限速80', '限速100',
+    '限速120', '禁止超车', '禁止重型货车超车', '优先权路口', '优先道路', '让行', '停车', '禁止机动车',
+    '禁止重型货车', '禁止驶入', '危险警告', '左转弯', '右转弯', '连续转弯', '路面不平', '路滑',
+    '右侧变窄', '道路施工', '交通信号灯', '行人', '儿童穿行', '自行车', '冰雪路面', '野生动物',
+    '解除所有限制', '前方右转', '前方左转', '仅直行', '直行或右转', '直行或左转', '靠右行驶', '靠左行驶',
+    '环岛', '解除超车限制', '解除重型货车超车限制'
+]
+
+
+# ============================================================================
+# 代码块 3: 数据预处理和增强
+# ============================================================================
+
+# 定义更强的数据增强策略
+data_transforms = {
+    'train': transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.RandomRotation(15),  # 增加旋转角度
+        transforms.RandomAffine(degrees=0, translate=(0.1, 0.1)),  # 平移
+        transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2),
+        transforms.RandomHorizontalFlip(p=0.3),  # 小概率水平翻转
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    ]),
+    'val': transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    ]),
+    'test': transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    ]),
+}
+
+
+# ============================================================================
+# 代码块 4: 自定义数据集类
+# ============================================================================
+
+class TrafficSignTrainDataset(Dataset):
+    """训练数据集"""
+    def __init__(self, img_dir, transform=None):
+        self.img_dir = img_dir
+        self.transform = transform
+        self.img_paths = []
+        self.labels = []
+
+        # 遍历所有类别文件夹
+        for label in range(NUM_CLASSES):
+            class_dir = os.path.join(img_dir, str(label))
+            if not os.path.exists(class_dir):
+                continue
+            for img_name in os.listdir(class_dir):
+                self.img_paths.append(os.path.join(class_dir, img_name))
+                self.labels.append(label)
+
+    def __len__(self):
+        return len(self.img_paths)
+
+    def __getitem__(self, idx):
+        img_path = self.img_paths[idx]
+        image = Image.open(img_path).convert('RGB')
+        label = self.labels[idx]
+
+        if self.transform:
+            image = self.transform(image)
+
+        return image, label
+
+
+class TrafficSignTestDataset(Dataset):
+    """测试数据集"""
+    def __init__(self, csv_path, img_dir, transform=None):
+        self.data_info = pd.read_csv(csv_path)
+        self.img_dir = img_dir
+        self.transform = transform
+
+        self.img_paths = self.data_info['Path'].apply(
+            lambda x: os.path.join(img_dir, x)
+        ).tolist()
+        self.labels = self.data_info['ClassId'].tolist()
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        img_path = self.img_paths[idx]
+        image = Image.open(img_path).convert('RGB')
+        label = self.labels[idx]
+
+        if self.transform:
+            image = self.transform(image)
+
+        return image, label
+
+
+# ============================================================================
+# 代码块 5: 数据集加载和划分
+# ============================================================================
+
+print("\n" + "="*60)
+print("正在加载和划分数据集...")
+print("="*60)
+
+# 加载完整训练集
+full_train_dataset = TrafficSignTrainDataset(
+    img_dir=TRAIN_DIR, 
+    transform=data_transforms['train']
+)
+
+# 加载测试集
+test_dataset = TrafficSignTestDataset(
+    csv_path=TEST_CSV_PATH, 
+    img_dir=DATA_DIR, 
+    transform=data_transforms['test']
+)
+
+# 将训练集划分为训练集和验证集
+train_size = len(full_train_dataset)
+indices = list(range(train_size))
+labels_for_split = [full_train_dataset.labels[i] for i in indices]
+
+train_indices, val_indices = train_test_split(
+    indices,
+    test_size=VALIDATION_SPLIT,
+    stratify=labels_for_split,  # 保持类别平衡
+    random_state=SEED
+)
+
+# 创建训练和验证数据集
+train_dataset = Subset(full_train_dataset, train_indices)
+val_dataset_with_aug = Subset(full_train_dataset, val_indices)
+
+# 为验证集创建无增强版本
+val_dataset_base = TrafficSignTrainDataset(
+    img_dir=TRAIN_DIR, 
+    transform=data_transforms['val']
+)
+val_dataset = Subset(val_dataset_base, val_indices)
+
+# 创建数据加载器
+train_loader = DataLoader(
+    train_dataset, 
+    batch_size=BATCH_SIZE, 
+    shuffle=True, 
+    num_workers=2
+)
+val_loader = DataLoader(
+    val_dataset, 
+    batch_size=BATCH_SIZE, 
+    shuffle=False, 
+    num_workers=2
+)
+test_loader = DataLoader(
+    test_dataset, 
+    batch_size=BATCH_SIZE, 
+    shuffle=False, 
+    num_workers=2
+)
+
+print(f"训练集大小: {len(train_dataset)}")
+print(f"验证集大小: {len(val_dataset)}")
+print(f"测试集大小: {len(test_dataset)}")
+
+# 分析类别分布
+print("\n类别分布分析:")
+label_counts = np.bincount(full_train_dataset.labels)
+print(f"最少样本类别: {label_counts.min()} 个")
+print(f"最多样本类别: {label_counts.max()} 个")
+print(f"平均样本数: {label_counts.mean():.1f} 个")
+
+
+# ============================================================================
+# 代码块 6: 模型定义（支持多种架构）
+# ============================================================================
+
+def create_model(model_name='resnet18', num_classes=NUM_CLASSES, pretrained=True):
+    """
+    创建模型
+    支持: resnet18, resnet34, resnet50, efficientnet_b0, mobilenet_v2
+    """
+    if model_name == 'resnet18':
+        model = models.resnet18(pretrained=pretrained)
+        num_ftrs = model.fc.in_features
+        model.fc = nn.Linear(num_ftrs, num_classes)
+    
+    elif model_name == 'resnet34':
+        model = models.resnet34(pretrained=pretrained)
+        num_ftrs = model.fc.in_features
+        model.fc = nn.Linear(num_ftrs, num_classes)
+    
+    elif model_name == 'resnet50':
+        model = models.resnet50(pretrained=pretrained)
+        num_ftrs = model.fc.in_features
+        model.fc = nn.Linear(num_ftrs, num_classes)
+    
+    elif model_name == 'efficientnet_b0':
+        model = models.efficientnet_b0(pretrained=pretrained)
+        num_ftrs = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(num_ftrs, num_classes)
+    
+    elif model_name == 'mobilenet_v2':
+        model = models.mobilenet_v2(pretrained=pretrained)
+        num_ftrs = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(num_ftrs, num_classes)
+    
+    else:
+        raise ValueError(f"不支持的模型: {model_name}")
+    
+    return model
+
+# 创建模型（可以修改model_name尝试不同架构）
+MODEL_NAME = 'resnet18'  # 可选: resnet34, resnet50, efficientnet_b0, mobilenet_v2
+print(f"\n创建模型: {MODEL_NAME}")
+model = create_model(MODEL_NAME, NUM_CLASSES)
+model = model.to(DEVICE)
+
+# 计算模型参数量
+total_params = sum(p.numel() for p in model.parameters())
+trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(f"总参数量: {total_params:,}")
+print(f"可训练参数: {trainable_params:,}")
+
+
+# ============================================================================
+# 代码块 7: 处理类别不平衡（可选）
+# ============================================================================
+
+# 计算类别权重
+USE_CLASS_WEIGHTS = True  # 设置为False关闭类别权重
+
+if USE_CLASS_WEIGHTS:
+    class_counts = np.bincount(full_train_dataset.labels)
+    class_weights = 1.0 / (class_counts + 1e-6)  # 避免除零
+    class_weights = class_weights / class_weights.sum() * NUM_CLASSES  # 归一化
+    class_weights = torch.FloatTensor(class_weights).to(DEVICE)
+    criterion = nn.CrossEntropyLoss(weight=class_weights)
+    print("\n使用加权交叉熵损失函数")
+else:
+    criterion = nn.CrossEntropyLoss()
+    print("\n使用标准交叉熵损失函数")
+
+# 定义优化器和学习率调度器
+optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE)
+
+# 学习率调度器：当验证损失不下降时降低学习率
+scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer, 
+    mode='min', 
+    factor=0.5,      # 学习率减半
+    patience=3,      # 容忍3个epoch
+    verbose=True,
+    min_lr=1e-6
+)
+
+
+# ============================================================================
+# 代码块 8: 训练和验证函数
+# ============================================================================
+
+def train_one_epoch(model, dataloader, criterion, optimizer, device):
+    """训练一个epoch"""
+    model.train()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+    
+    for images, labels in dataloader:
+        images = images.to(device)
+        labels = labels.to(device)
+        
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+        
+        running_loss += loss.item() * images.size(0)
+        _, predicted = torch.max(outputs.data, 1)
+        total += labels.size(0)
+        correct += (predicted == labels).sum().item()
+    
+    epoch_loss = running_loss / total
+    epoch_acc = 100 * correct / total
+    return epoch_loss, epoch_acc
+
+
+def validate(model, dataloader, criterion, device):
+    """验证函数"""
+    model.eval()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+    
+    with torch.no_grad():
+        for images, labels in dataloader:
+            images = images.to(device)
+            labels = labels.to(device)
+            
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+            
+            running_loss += loss.item() * images.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total += labels.size(0)
+            correct += (predicted == labels).sum().item()
+    
+    epoch_loss = running_loss / total
+    epoch_acc = 100 * correct / total
+    return epoch_loss, epoch_acc
+
+
+# ============================================================================
+# 代码块 9: 主训练循环（含早停机制）
+# ============================================================================
+
+print("\n" + "="*60)
+print("开始训练")
+print("="*60)
+
+# 用于记录的列表
+train_losses = []
+train_accs = []
+val_losses = []
+val_accs = []
+
+# 早停相关变量
+best_val_loss = float('inf')
+best_val_acc = 0.0
+patience_counter = 0
+best_model_path = os.path.join(DRIVE_PROJECT_PATH, f'best_{MODEL_NAME}_model.pth')
+
+for epoch in range(EPOCHS):
+    # 训练阶段
+    train_loss, train_acc = train_one_epoch(
+        model, train_loader, criterion, optimizer, DEVICE
+    )
+    train_losses.append(train_loss)
+    train_accs.append(train_acc)
+    
+    # 验证阶段
+    val_loss, val_acc = validate(
+        model, val_loader, criterion, DEVICE
+    )
+    val_losses.append(val_loss)
+    val_accs.append(val_acc)
+    
+    # 学习率调度
+    scheduler.step(val_loss)
+    
+    # 打印信息
+    print(f"Epoch [{epoch+1}/{EPOCHS}]")
+    print(f"  训练 - Loss: {train_loss:.4f}, Acc: {train_acc:.2f}%")
+    print(f"  验证 - Loss: {val_loss:.4f}, Acc: {val_acc:.2f}%")
+    print(f"  当前学习率: {optimizer.param_groups[0]['lr']:.6f}")
+    
+    # 早停逻辑
+    if val_loss < best_val_loss:
+        best_val_loss = val_loss
+        best_val_acc = val_acc
+        patience_counter = 0
+        # 保存最佳模型
+        torch.save({
+            'epoch': epoch,
+            'model_state_dict': model.state_dict(),
+            'optimizer_state_dict': optimizer.state_dict(),
+            'val_loss': val_loss,
+            'val_acc': val_acc,
+        }, best_model_path)
+        print(f"  ✓ 保存最佳模型 (Val Loss: {val_loss:.4f})")
+    else:
+        patience_counter += 1
+        print(f"  ✗ 验证损失未改善 ({patience_counter}/{EARLY_STOP_PATIENCE})")
+    
+    if patience_counter >= EARLY_STOP_PATIENCE:
+        print(f"\n早停触发！在第 {epoch+1} 轮停止训练")
+        break
+    
+    print("-" * 60)
+
+print("\n训练完成！")
+print(f"最佳验证损失: {best_val_loss:.4f}")
+print(f"最佳验证准确率: {best_val_acc:.2f}%")
+
+# 加载最佳模型
+checkpoint = torch.load(best_model_path)
+model.load_state_dict(checkpoint['model_state_dict'])
+print(f"已加载最佳模型（第 {checkpoint['epoch']+1} 轮）")
+
+
+# ============================================================================
+# 代码块 10: 测试集评估
+# ============================================================================
+
+print("\n" + "="*60)
+print("在测试集上进行最终评估")
+print("="*60)
+
+model.eval()
+all_preds = []
+all_labels = []
+all_probs = []
+
+with torch.no_grad():
+    for images, labels in test_loader:
+        images = images.to(DEVICE)
+        labels = labels.to(DEVICE)
+        
+        outputs = model(images)
+        probabilities = torch.nn.functional.softmax(outputs, dim=1)
+        _, predicted = torch.max(outputs.data, 1)
+        
+        all_preds.extend(predicted.cpu().numpy())
+        all_labels.extend(labels.cpu().numpy())
+        all_probs.extend(probabilities.cpu().numpy())
+
+# 计算测试准确率
+test_accuracy = 100 * np.mean(np.array(all_preds) == np.array(all_labels))
+print(f"\n测试集准确率: {test_accuracy:.2f}%")
+
+# 详细分类报告
+print("\n" + "="*60)
+print("分类报告")
+print("="*60)
+print(classification_report(
+    all_labels, 
+    all_preds, 
+    target_names=[CLASS_NAMES[i] for i in range(NUM_CLASSES)],
+    zero_division=0
+))
+
+
+# ============================================================================
+# 代码块 11: 训练曲线可视化
+# ============================================================================
+
+print("\n绘制训练曲线...")
+
+fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+
+# 损失曲线
+axes[0, 0].plot(train_losses, label='训练损失', linewidth=2)
+axes[0, 0].plot(val_losses, label='验证损失', linewidth=2)
+axes[0, 0].set_title('训练和验证损失曲线', fontsize=14, fontweight='bold')
+axes[0, 0].set_xlabel('Epoch')
+axes[0, 0].set_ylabel('Loss')
+axes[0, 0].legend()
+axes[0, 0].grid(True, alpha=0.3)
+
+# 准确率曲线
+axes[0, 1].plot(train_accs, label='训练准确率', linewidth=2)
+axes[0, 1].plot(val_accs, label='验证准确率', linewidth=2)
+axes[0, 1].set_title('训练和验证准确率曲线', fontsize=14, fontweight='bold')
+axes[0, 1].set_xlabel('Epoch')
+axes[0, 1].set_ylabel('Accuracy (%)')
+axes[0, 1].legend()
+axes[0, 1].grid(True, alpha=0.3)
+
+# 混淆矩阵（简化版，只显示部分）
+cm = confusion_matrix(all_labels, all_preds)
+# 只显示前20个类别的混淆矩阵（完整版太大）
+cm_subset = cm[:20, :20]
+sns.heatmap(cm_subset, annot=True, fmt='d', cmap='Blues', 
+            ax=axes[1, 0], cbar=True, square=True)
+axes[1, 0].set_title('混淆矩阵 (前20类)', fontsize=14, fontweight='bold')
+axes[1, 0].set_xlabel('预测标签')
+axes[1, 0].set_ylabel('真实标签')
+
+# 每个类别的准确率
+class_correct = np.zeros(NUM_CLASSES)
+class_total = np.zeros(NUM_CLASSES)
+for true, pred in zip(all_labels, all_preds):
+    class_total[true] += 1
+    if true == pred:
+        class_correct[true] += 1
+
+class_acc = np.divide(class_correct, class_total, 
+                      out=np.zeros_like(class_correct), 
+                      where=class_total!=0) * 100
+
+# 显示准确率最低的10个类别
+worst_classes = np.argsort(class_acc)[:10]
+axes[1, 1].barh(range(10), class_acc[worst_classes], color='coral')
+axes[1, 1].set_yticks(range(10))
+axes[1, 1].set_yticklabels([CLASS_NAMES[i] for i in worst_classes], fontsize=9)
+axes[1, 1].set_xlabel('准确率 (%)')
+axes[1, 1].set_title('准确率最低的10个类别', fontsize=14, fontweight='bold')
+axes[1, 1].grid(True, alpha=0.3, axis='x')
+
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'training_results.png'), dpi=300)
+plt.show()
+
+print("训练曲线已保存！")
+
+
+# ============================================================================
+# 代码块 12: 完整混淆矩阵可视化
+# ============================================================================
+
+print("\n绘制完整混淆矩阵...")
+
+plt.figure(figsize=(20, 20))
+sns.heatmap(cm, annot=False, fmt='d', cmap='Blues', 
+            cbar=True, square=True, linewidths=0.5)
+plt.title('完整混淆矩阵 (43类)', fontsize=16, fontweight='bold')
+plt.xlabel('预测标签', fontsize=12)
+plt.ylabel('真实标签', fontsize=12)
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'confusion_matrix_full.png'), dpi=300)
+plt.show()
+
+
+# ============================================================================
+# 代码块 13: 错误案例分析
+# ============================================================================
+
+print("\n" + "="*60)
+print("错误案例分析")
+print("="*60)
+
+# 收集所有错误预测
+wrong_predictions = []
+for idx, (pred, true, prob) in enumerate(zip(all_preds, all_labels, all_probs)):
+    if pred != true:
+        confidence = prob[pred]
+        wrong_predictions.append({
+            'index': idx,
+            'true_label': true,
+            'true_name': CLASS_NAMES[true],
+            'pred_label': pred,
+            'pred_name': CLASS_NAMES[pred],
+            'confidence': confidence
+        })
+
+print(f"总错误数: {len(wrong_predictions)} / {len(all_labels)}")
+print(f"错误率: {len(wrong_predictions)/len(all_labels)*100:.2f}%")
+
+# 找出最自信的错误预测（模型很确信但错了）
+top_confident_wrong = sorted(wrong_predictions, 
+                             key=lambda x: x['confidence'], 
+                             reverse=True)[:10]
+
+print("\n最自信的10个错误预测:")
+for i, item in enumerate(top_confident_wrong, 1):
+    print(f"{i}. 真实: {item['true_name']}, "
+          f"预测: {item['pred_name']}, "
+          f"置信度: {item['confidence']:.2%}")
+
+# 可视化错误案例
+fig, axes = plt.subplots(2, 5, figsize=(20, 8))
+axes = axes.ravel()
+
+for i, item in enumerate(top_confident_wrong[:10]):
+    idx = item['index']
+    img_path = test_dataset.img_paths[idx]
+    img = Image.open(img_path).convert('RGB')
+    
+    axes[i].imshow(img)
+    axes[i].axis('off')
+    title = f"真实: {item['true_name']}\n预测: {item['pred_name']}\n({item['confidence']:.1%})"
+    axes[i].set_title(title, fontsize=10, color='red')
+
+plt.suptitle('最自信的错误预测案例', fontsize=16, fontweight='bold')
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'error_cases.png'), dpi=300)
+plt.show()
+
+
+# ============================================================================
+# 代码块 14: 单张图片测试（交互式）
+# ============================================================================
+
+def predict_single_image(image_path, model, transform, device):
+    """预测单张图片"""
+    model.eval()
+    
+    # 加载和预处理图片
+    image_pil = Image.open(image_path).convert('RGB')
+    image_tensor = transform(image_pil)
+    image_batch = image_tensor.unsqueeze(0).to(device)
+    
+    # 预测
+    with torch.no_grad():
+        output = model(image_batch)
+        probabilities = torch.nn.functional.softmax(output, dim=1)
+        top_prob, top_idx = torch.max(probabilities, 1)
+        
+        # 获取Top-3预测
+        top3_prob, top3_idx = torch.topk(probabilities, 3)
+        top3_prob = top3_prob[0].cpu().numpy()
+        top3_idx = top3_idx[0].cpu().numpy()
+    
+    return image_pil, top_idx.item(), top_prob.item(), top3_idx, top3_prob
+
+
+# 随机测试一张图片
+print("\n" + "="*60)
+print("随机测试单张图片")
+print("="*60)
+
+random_idx = random.randint(0, len(test_dataset) - 1)
+image_path = test_dataset.img_paths[random_idx]
+true_label_idx = test_dataset.labels[random_idx]
+true_label_name = CLASS_NAMES[true_label_idx]
+
+print(f"图片路径: {image_path}")
+print(f"真实标签: {true_label_name}")
+
+# 预测
+img_pil, pred_idx, pred_prob, top3_idx, top3_prob = predict_single_image(
+    image_path, model, data_transforms['test'], DEVICE
+)
+
+print(f"\n预测结果:")
+print(f"Top-1: {CLASS_NAMES[pred_idx]} ({pred_prob*100:.2f}%)")
+print(f"\nTop-3预测:")
+for i, (idx, prob) in enumerate(zip(top3_idx, top3_prob), 1):
+    print(f"  {i}. {CLASS_NAMES[idx]} ({prob*100:.2f}%)")
+
+# 可视化
+plt.figure(figsize=(10, 6))
+plt.subplot(1, 2, 1)
+plt.imshow(img_pil)
+plt.axis('off')
+result = "✓ 正确" if pred_idx == true_label_idx else "✗ 错误"
+plt.title(f"真实: {true_label_name}\n预测: {CLASS_NAMES[pred_idx]}\n{result}", 
+          fontsize=12, fontweight='bold')
+
+# Top-3柱状图
+plt.subplot(1, 2, 2)
+colors = ['green' if idx == true_label_idx else 'blue' for idx in top3_idx]
+plt.barh(range(3), top3_prob * 100, color=colors)
+plt.yticks(range(3), [CLASS_NAMES[idx] for idx in top3_idx])
+plt.xlabel('置信度 (%)')
+plt.title('Top-3 预测置信度', fontsize=12, fontweight='bold')
+plt.xlim(0, 100)
+plt.gca().invert_yaxis()
+
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'single_prediction.png'), dpi=300)
+plt.show()
+
+
+# ============================================================================
+# 代码块 15: 生成实验报告数据
+# ============================================================================
+
+print("\n" + "="*60)
+print("生成实验报告统计数据")
+print("="*60)
+
+# 计算各种指标
+from sklearn.metrics import precision_recall_fscore_support
+
+precision, recall, f1, support = precision_recall_fscore_support(
+    all_labels, all_preds, average=None, zero_division=0
+)
+
+# 创建结果DataFrame
+results_df = pd.DataFrame({
+    '类别ID': range(NUM_CLASSES),
+    '类别名称': CLASS_NAMES,
+    '样本数': support,
+    '精确率': precision * 100,
+    '召回率': recall * 100,
+    'F1分数': f1 * 100,
+    '准确率': class_acc
+})
+
+# 保存到CSV
+results_csv_path = os.path.join(DRIVE_PROJECT_PATH, 'classification_results.csv')
+results_df.to_csv(results_csv_path, index=False, encoding='utf-8-sig')
+print(f"分类结果已保存到: {results_csv_path}")
+
+# 打印统计摘要
+print("\n整体性能指标:")
+print(f"  平均精确率: {precision.mean()*100:.2f}%")
+print(f"  平均召回率: {recall.mean()*100:.2f}%")
+print(f"  平均F1分数: {f1.mean()*100:.2f}%")
+print(f"  测试准确率: {test_accuracy:.2f}%")
+
+# 找出表现最好和最差的类别
+best_classes = np.argsort(class_acc)[-5:][::-1]
+worst_classes = np.argsort(class_acc)[:5]
+
+print("\n表现最好的5个类别:")
+for i, idx in enumerate(best_classes, 1):
+    print(f"  {i}. {CLASS_NAMES[idx]}: {class_acc[idx]:.2f}%")
+
+print("\n表现最差的5个类别:")
+for i, idx in enumerate(worst_classes, 1):
+    print(f"  {i}. {CLASS_NAMES[idx]}: {class_acc[idx]:.2f}%")
+
+
+# ============================================================================
+# 代码块 16: 可视化每类别性能
+# ============================================================================
+
+print("\n绘制每类别性能对比图...")
+
+fig, axes = plt.subplots(2, 2, figsize=(18, 12))
+
+# 1. 每个类别的F1分数
+axes[0, 0].bar(range(NUM_CLASSES), f1 * 100, color='skyblue', edgecolor='navy')
+axes[0, 0].axhline(y=f1.mean()*100, color='red', linestyle='--', 
+                    label=f'平均: {f1.mean()*100:.1f}%')
+axes[0, 0].set_xlabel('类别ID')
+axes[0, 0].set_ylabel('F1分数 (%)')
+axes[0, 0].set_title('各类别F1分数', fontsize=14, fontweight='bold')
+axes[0, 0].legend()
+axes[0, 0].grid(True, alpha=0.3, axis='y')
+
+# 2. 精确率 vs 召回率
+axes[0, 1].scatter(recall * 100, precision * 100, s=100, alpha=0.6, 
+                   c=class_acc, cmap='RdYlGn', edgecolors='black')
+axes[0, 1].plot([0, 100], [0, 100], 'k--', alpha=0.3)
+axes[0, 1].set_xlabel('召回率 (%)')
+axes[0, 1].set_ylabel('精确率 (%)')
+axes[0, 1].set_title('精确率-召回率散点图', fontsize=14, fontweight='bold')
+axes[0, 1].grid(True, alpha=0.3)
+cbar = plt.colorbar(axes[0, 1].collections[0], ax=axes[0, 1])
+cbar.set_label('准确率 (%)')
+
+# 3. 样本数 vs 准确率
+axes[1, 0].scatter(support, class_acc, s=100, alpha=0.6, 
+                   c=class_acc, cmap='RdYlGn', edgecolors='black')
+axes[1, 0].set_xlabel('测试集样本数')
+axes[1, 0].set_ylabel('准确率 (%)')
+axes[1, 0].set_title('样本数与准确率关系', fontsize=14, fontweight='bold')
+axes[1, 0].grid(True, alpha=0.3)
+
+# 4. 类别准确率排序
+sorted_indices = np.argsort(class_acc)
+colors = ['red' if acc < 80 else 'orange' if acc < 90 else 'green' 
+          for acc in class_acc[sorted_indices]]
+axes[1, 1].barh(range(NUM_CLASSES), class_acc[sorted_indices], color=colors, alpha=0.7)
+axes[1, 1].set_xlabel('准确率 (%)')
+axes[1, 1].set_ylabel('类别 (排序)')
+axes[1, 1].set_title('类别准确率排序', fontsize=14, fontweight='bold')
+axes[1, 1].axvline(x=90, color='green', linestyle='--', alpha=0.5, label='90%')
+axes[1, 1].axvline(x=80, color='orange', linestyle='--', alpha=0.5, label='80%')
+axes[1, 1].legend()
+axes[1, 1].grid(True, alpha=0.3, axis='x')
+
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'class_performance.png'), dpi=300)
+plt.show()
+
+
+# ============================================================================
+# 代码块 17: 保存最终模型和实验配置
+# ============================================================================
+
+print("\n" + "="*60)
+print("保存最终结果")
+print("="*60)
+
+# 保存实验配置
+experiment_config = {
+    '模型架构': MODEL_NAME,
+    '训练轮数': len(train_losses),
+    '批次大小': BATCH_SIZE,
+    '初始学习率': LEARNING_RATE,
+    '优化器': 'Adam',
+    '学习率调度': 'ReduceLROnPlateau',
+    '早停容忍度': EARLY_STOP_PATIENCE,
+    '数据增强': 'RandomRotation, RandomAffine, ColorJitter, RandomHorizontalFlip',
+    '是否使用类别权重': USE_CLASS_WEIGHTS,
+    '设备': str(DEVICE),
+    '训练集大小': len(train_dataset),
+    '验证集大小': len(val_dataset),
+    '测试集大小': len(test_dataset),
+    '最佳验证损失': f"{best_val_loss:.4f}",
+    '最佳验证准确率': f"{best_val_acc:.2f}%",
+    '测试准确率': f"{test_accuracy:.2f}%",
+    '平均F1分数': f"{f1.mean()*100:.2f}%",
+}
+
+import json
+config_path = os.path.join(DRIVE_PROJECT_PATH, 'experiment_config.json')
+with open(config_path, 'w', encoding='utf-8') as f:
+    json.dump(experiment_config, f, indent=4, ensure_ascii=False)
+
+print(f"实验配置已保存到: {config_path}")
+
+# 保存训练历史
+history = {
+    'train_loss': train_losses,
+    'train_acc': train_accs,
+    'val_loss': val_losses,
+    'val_acc': val_accs
+}
+history_path = os.path.join(DRIVE_PROJECT_PATH, 'training_history.json')
+with open(history_path, 'w') as f:
+    json.dump(history, f, indent=4)
+
+print(f"训练历史已保存到: {history_path}")
+
+# 打印所有保存的文件
+print("\n生成的文件列表:")
+saved_files = [
+    f'best_{MODEL_NAME}_model.pth',
+    'training_results.png',
+    'confusion_matrix_full.png',
+    'error_cases.png',
+    'single_prediction.png',
+    'classification_results.csv',
+    'class_performance.png',
+    'experiment_config.json',
+    'training_history.json'
+]
+for filename in saved_files:
+    filepath = os.path.join(DRIVE_PROJECT_PATH, filename)
+    if os.path.exists(filepath):
+        size = os.path.getsize(filepath) / 1024  # KB
+        print(f"  ✓ {filename} ({size:.1f} KB)")
+
+
+# ============================================================================
+# 代码块 18: 打印实验总结报告
+# ============================================================================
+
+print("\n" + "="*60)
+print("实验总结报告")
+print("="*60)
+
+print(f"""
+模型信息:
+  - 架构: {MODEL_NAME}
+  - 参数量: {total_params:,}
+  - 可训练参数: {trainable_params:,}
+
+数据集信息:
+  - 训练集: {len(train_dataset)} 张
+  - 验证集: {len(val_dataset)} 张
+  - 测试集: {len(test_dataset)} 张
+  - 类别数: {NUM_CLASSES}
+
+训练配置:
+  - 训练轮数: {len(train_losses)} (最大 {EPOCHS})
+  - 批次大小: {BATCH_SIZE}
+  - 初始学习率: {LEARNING_RATE}
+  - 早停容忍度: {EARLY_STOP_PATIENCE}
+  - 是否使用类别权重: {'是' if USE_CLASS_WEIGHTS else '否'}
+
+性能指标:
+  - 最佳验证准确率: {best_val_acc:.2f}%
+  - 测试准确率: {test_accuracy:.2f}%
+  - 平均精确率: {precision.mean()*100:.2f}%
+  - 平均召回率: {recall.mean()*100:.2f}%
+  - 平均F1分数: {f1.mean()*100:.2f}%
+
+错误分析:
+  - 总错误数: {len(wrong_predictions)}
+  - 错误率: {len(wrong_predictions)/len(all_labels)*100:.2f}%
+  - 表现最好类别: {CLASS_NAMES[best_classes[0]]} ({class_acc[best_classes[0]]:.2f}%)
+  - 表现最差类别: {CLASS_NAMES[worst_classes[0]]} ({class_acc[worst_classes[0]]:.2f}%)
+""")
+
+print("="*60)
+print("所有代码执行完毕！")
+print("="*60)
+
+
+# ============================================================================
+# 代码块 19: (可选) 尝试不同模型的对比实验
+# ============================================================================
+
+# 取消下面的注释来运行模型对比实验
+"""
+print("\n" + "="*60)
+print("模型对比实验")
+print("="*60)
+
+model_names = ['resnet18', 'resnet34', 'mobilenet_v2']
+comparison_results = {}
+
+for model_name in model_names:
+    print(f"\n训练 {model_name}...")
+    
+    # 创建新模型
+    test_model = create_model(model_name, NUM_CLASSES)
+    test_model = test_model.to(DEVICE)
+    
+    # 定义优化器和损失函数
+    test_optimizer = optim.Adam(test_model.parameters(), lr=LEARNING_RATE)
+    test_criterion = nn.CrossEntropyLoss()
+    
+    # 快速训练5个epoch
+    for epoch in range(5):
+        train_loss, train_acc = train_one_epoch(
+            test_model, train_loader, test_criterion, test_optimizer, DEVICE
+        )
+        val_loss, val_acc = validate(
+            test_model, val_loader, test_criterion, DEVICE
+        )
+        print(f"  Epoch {epoch+1}/5 - Val Acc: {val_acc:.2f}%")
+    
+    # 测试
+    test_loss, test_acc = validate(test_model, test_loader, test_criterion, DEVICE)
+    comparison_results[model_name] = test_acc
+    print(f"{model_name} 测试准确率: {test_acc:.2f}%")
+
+# 可视化对比结果
+plt.figure(figsize=(10, 6))
+models = list(comparison_results.keys())
+accs = list(comparison_results.values())
+plt.bar(models, accs, color='steelblue', edgecolor='navy', alpha=0.7)
+plt.ylabel('测试准确率 (%)')
+plt.title('不同模型性能对比', fontsize=14, fontweight='bold')
+plt.ylim(0, 100)
+for i, (model, acc) in enumerate(comparison_results.items()):
+    plt.text(i, acc + 1, f'{acc:.2f}%', ha='center', fontweight='bold')
+plt.grid(True, alpha=0.3, axis='y')
+plt.tight_layout()
+plt.savefig(os.path.join(DRIVE_PROJECT_PATH, 'model_comparison.png'), dpi=300)
+plt.show()
+"""
